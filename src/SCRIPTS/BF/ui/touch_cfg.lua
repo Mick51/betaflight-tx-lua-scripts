@@ -1643,7 +1643,17 @@ end
 -- ============================================================================
 
 local menuOpen = false
-local uiSwitchedToLvgl = false
+local function hasLvglSupport()
+    if lvgl == nil then return false end
+    local _, _, major, minor, rev, osname = getVersion()
+    if osname ~= "EdgeTX" or not major then return false end
+    if major > 2 then return true end
+    if major == 2 and minor > 12 then return true end
+    if major == 2 and minor == 12 and (rev or 0) >= 1 then return true end
+    if major == 2 and minor == 11 and (rev or 0) >= 7 then return true end
+    return false
+end
+
 local function saveUiPref(mode)
     local f = io.open("/SCRIPTS/BF/ui.cfg", "w")
     if f then
@@ -1654,7 +1664,7 @@ end
 
 local function drawLangMenu()
     hitBoxes = {}
-    local hasLvgl = (lvgl ~= nil)
+    local hasLvgl = hasLvglSupport()
     local w = math.min(280, T.W - 24)
     local h = hasLvgl and 196 or 158
     local x, y = math.floor((T.W - w) / 2), math.floor((T.H - h) / 2)
@@ -1679,11 +1689,11 @@ local function drawLangMenu()
     rowY = rowY + 38
 
     if hasLvgl then
-        local uiLbl = uiSwitchedToLvgl and "UI: LVGL set (reopen tool)" or "UI: Use LVGL (reopen)"
-        T.button(x + 12, rowY, w - 24, 32, uiLbl, uiSwitchedToLvgl and T.BG_BTN_ACT or T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, T.COL_OK, T.FL_SML)
+        T.button(x + 12, rowY, w - 24, 32, "UI: Use LVGL (reopen)", T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, T.COL_OK, T.FL_SML)
         addHit(x + 12, rowY, w - 24, 32, function()
             saveUiPref("lvgl")
-            uiSwitchedToLvgl = true
+            menuOpen = false
+            shouldExit = true
         end, 9)
         rowY = rowY + 38
     end

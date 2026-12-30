@@ -4,7 +4,7 @@ chdir("/SCRIPTS/BF")
 apiVersion = 0
 mcuId = nil
 
-local UI_BUILD = "bf_cfg_v13"
+local UI_BUILD = "bf_cfg_v14"
 local M = {}
 
 local function readUiPref()
@@ -18,21 +18,28 @@ local function readUiPref()
     return v
 end
 
+local _, rv, major, minor, rev, osname = getVersion()
+local isEdgeTx = (osname == "EdgeTX")
+
 local function hasLvglSupport()
-    if lvgl == nil then return false end
-    local _, _, major, minor, rev = getVersion()
-    if not major then return true end
+    if not isEdgeTx or lvgl == nil or not major then return false end
     if major > 2 then return true end
+    if major == 2 and minor > 12 then return true end
     if major == 2 and minor == 12 and (rev or 0) >= 1 then return true end
     if major == 2 and minor == 11 and (rev or 0) >= 7 then return true end
     return false
 end
 
 local uiPref = readUiPref()
-local lvglSupported = hasLvglSupport()
 local isHighRes = (LCD_W or 0) >= 320
-local useTouchCfg = isHighRes and (uiPref == "touch" or (not lvglSupported and uiPref ~= "lcd" and lcd and lcd.RGB ~= nil))
-local useLvglUi = isHighRes and lvglSupported and not useTouchCfg and uiPref ~= "lcd"
+local lvglSupported = isHighRes and hasLvglSupport()
+local touchSupported = isEdgeTx and isHighRes and lcd ~= nil and lcd.RGB ~= nil
+
+-- Keep ui/lvgl.lua as default on LVGL-capable EdgeTX (selectable via ui.cfg),
+-- enable ui/touch_cfg.lua automatically on supported non-LVGL EdgeTX colour radios,
+-- and keep ui/lcd.lua on OpenTX colour radios and monochrome radios.
+local useTouchCfg = touchSupported and (uiPref == "touch" or (not lvglSupported and uiPref ~= "lcd"))
+local useLvglUi = lvglSupported and not useTouchCfg and uiPref ~= "lcd"
 
 -- Always read scripts_compiled.lua as text ('t') so an old .luac cannot mask
 -- an updated installation. When the build tag mismatches, compile.lua recompiles
@@ -49,7 +56,6 @@ local UI
 
 local function init()
     local applyMock
-    local _, rv = getVersion()
     if rv and string.sub(rv, -5) == "-simu" then
         local mock = loadScript("/SCRIPTS/BFSimulator/bfsimulator.lua")
         if mock then
