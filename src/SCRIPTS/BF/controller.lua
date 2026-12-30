@@ -1,20 +1,8 @@
--- Everything the tool does that is not drawing.
---
--- The split runs along one line: whatever a colour radio would do the same way
--- as a 128x64 one lives here, and whatever depends on how the screen is built
--- lives in the renderer. So this file owns the state machine, page load and
--- unload, the MSP request/reply pump, byte packing, and which entries the
--- popup menu offers -- and knows nothing about lcd.*, lvgl, coordinates,
--- scrolling, focus, or events.
---
--- Callers reach it through intent (openPage, savePage, incFieldValue), never
--- by poking state, so a second renderer needs no second copy of any of this.
-
+-- Core controller: MSP state machine, dirty tracking & dashboard status
 local loader = assert(loadScript("loader.lua"))()
 
 local Controller = {}
 
--- Where the tool is. The renderer switches on this and nothing else.
 Controller.status = {
     init = 1,
     mainMenu = 2,
@@ -24,7 +12,10 @@ Controller.status = {
 local status = Controller.status
 
 local uiMsp = {
+    fcVersion = 3,
     reboot = 68,
+    attitude = 108,
+    statusEx = 150,
     eepromWrite = 250,
 }
 
@@ -37,26 +28,56 @@ local saveTS = 0
 local saveRetries = 0
 local init
 
---- Read by the renderer, written only here.
 Controller.state = status.init
 Controller.Page = nil
 Controller.PageFiles = nil
 Controller.currentPage = 1
 Controller.saving = false
-
---- Bumped when a reply changes what the open page's fields say. A renderer
---- that builds widgets against those fields can watch this instead of watching
---- for replies: a re-read that comes back with the values it was sent -- which
---- is what a save normally answers -- leaves it at rest, and the screen the
---- user is looking at stands.
 Controller.valuesRev = 0
 
--- ============================================================================
--- Globals the pages rely on
--- ============================================================================
+-- Live FC status for Dashboard (MSP_STATUS_EX)
+Controller.fcStatus = {
+    loaded = false,
+    cycleTime = 0,
+    i2cErrors = 0,
+    sensors = 0,
+    armed = false,
+    pidProfile = 1,
+    pidProfileCount = 3,
+    cpuLoad = 0,
+    rateProfile = 1,
+    lastPollTS = 0,
+    lastRxTS = 0,
+}
 
--- vtx.lua calls this, and pages are loaded into the same global environment,
--- so it has to stay a global rather than become a Controller method.
+-- Exact FC Firmware Version (MSP_FC_VERSION = 3)
+Controller.fcVersion = {
+    loaded = false,
+    major = 0,
+    minor = 0,
+    patch = 0,
+    str = nil,
+    lastPollTS = 0,
+}
+
+-- Live 3D Drone Attitude for Setup/Dashboard (MSP_ATTITUDE = 108)
+Controller.attitude = {
+    roll = 0,
+    pitch = 0,
+    yaw = 0,
+    yawOffset = 0,
+    loaded = false,
+    lastPollTS = 0,
+    lastRxTS = 0,
+}
+local attSensorCache = nil
+
+-- Snapshot of loaded values for unsaved-changes tracking
+local cleanValues = {}
+local cleanPageRef = nil
+local boardInfoCache = nil
+local boardInfoChecked = false
+
 function clipValue(val, min, max)
     if val < min then
         val = min
@@ -67,27 +88,152 @@ function clipValue(val, min, max)
 end
 
 -- ============================================================================
+-- Unsaved changes tracking
+-- ============================================================================
+
+local function clearDirtyTracking()
+    cleanValues = {}
+    cleanPageRef = nil
+end
+
+function Controller.snapshotClean()
+    local Page = Controller.Page
+    cleanValues = {}
+    cleanPageRef = Page
+    if not Page or not Page.fields then return end
+    for i = 1, #Page.fields do
+        cleanValues[i] = Page.fields[i].value
+    end
+end
+
+function Controller.getCleanValue(f)
+    local Page = Controller.Page
+    if not Page or Page ~= cleanPageRef or not Page.fields then return nil end
+    for i = 1, #Page.fields do
+        if Page.fields[i] == f then
+            return cleanValues[i]
+        end
+    end
+    return nil
+end
+
+function Controller.resetField(f)
+    local clean = Controller.getCleanValue(f)
+    if clean ~= nil and Controller.isFieldEditable(f) then
+        Controller.setFieldValue(f, clean)
+        Controller.postEdit(f)
+    end
+end
+
+function Controller.isFieldDirty(f)
+    local Page = Controller.Page
+    if not Page or Page ~= cleanPageRef or not Page.values or not Page.write then
+        return false
+    end
+    if Page.title == "OSD Elements" and Page.fields[1] == f then
+        return false
+    end
+    if f.ro or not f.vals then
+        return false
+    end
+    for i = 1, #Page.fields do
+        if Page.fields[i] == f then
+            return cleanValues[i] ~= nil and f.value ~= cleanValues[i]
+        end
+    end
+    return false
+end
+
+function Controller.dirtyCount()
+    local Page = Controller.Page
+    if not Page or Page ~= cleanPageRef or not Page.values or not Page.write then
+        return 0
+    end
+    local count = 0
+    local startIdx = (Page.title == "OSD Elements") and 2 or 1
+    for i = startIdx, #Page.fields do
+        local f = Page.fields[i]
+        if not f.ro and f.vals and cleanValues[i] ~= nil and f.value ~= cleanValues[i] then
+            count = count + 1
+        end
+    end
+    return count
+end
+
+function Controller.isPageDirty()
+    return Controller.dirtyCount() > 0
+end
+
+function Controller.firmwareVersionText()
+    local fv = Controller.fcVersion
+    if fv.loaded and fv.str then
+        return fv.str
+    end
+    local v = apiVersion or 0
+    if v >= 1.49 then return "2026.12" end
+    if v >= 1.48 then return "2026.6" end
+    if v >= 1.47 then return "2025.12" end
+    if v >= 1.46 then return "4.5" end
+    if v >= 1.45 then return "4.4" end
+    if v >= 1.44 then return "4.3" end
+    if v >= 1.43 then return "4.2" end
+    return nil
+end
+
+function Controller.firmwareLabel()
+    local ver = Controller.firmwareVersionText()
+    if ver then
+        return "Betaflight " .. ver
+    end
+    local v = apiVersion or 0
+    if v > 0 then return string.format("API %.2f", v) end
+    return "Betaflight"
+end
+
+function Controller.firmwareShort()
+    local ver = Controller.firmwareVersionText()
+    if ver then
+        return "BF " .. ver
+    end
+    return string.format("API %.2f", apiVersion or 0)
+end
+
+function Controller.getBoardInfo()
+    if boardInfoChecked or not mcuId then
+        return boardInfoCache
+    end
+    boardInfoChecked = true
+    local chunk = loadScript("BOARD_INFO/" .. tostring(mcuId) .. ".lua")
+    if chunk then
+        local ok, data = pcall(chunk)
+        if ok and type(data) == "table" then
+            boardInfoCache = data
+        end
+    end
+    return boardInfoCache
+end
+
+function Controller.resetBoardInfoCache()
+    boardInfoChecked = false
+    boardInfoCache = nil
+end
+
+-- ============================================================================
 -- Page lifecycle
 -- ============================================================================
 
---- Drop the loaded page so the next frame re-reads it from the FC.
 function Controller.reload()
     Controller.Page = nil
     Controller.saving = false
     saveTS = 0
+    clearDirtyTracking()
     collectgarbage()
 end
 
---- Re-read the open page's values without reloading the page itself. This is
---- where a save ends, rather than in reload(): re-running the page script
---- builds a fresh set of labels and fields, and a renderer holding widgets
---- bound to the old ones can only throw the screen away and build it again,
---- taking the focus and the scroll position with it. A save cannot change the
---- shape of the page it saved, only the values on it, so only the values are
---- fetched again -- into the tables that are already on screen.
 function Controller.refreshValues()
     Controller.saving = false
     saveTS = 0
+    clearDirtyTracking()
     local Page = Controller.Page
     if Page then
         Page.values = nil
@@ -99,9 +245,6 @@ local function incMax(val, inc, base)
     return ((val + inc + base - 1) % base) + 1
 end
 
---- Load the page for currentPage, diverting to a confirmation screen when the
---- page declares a precondition that is not met (a missing board info or VTX
---- table the FC has to be asked for first).
 function Controller.selectPage()
     if Controller.Page then
         return
@@ -115,6 +258,7 @@ function Controller.selectPage()
         end
     end
     Controller.Page = loader("PAGES/" .. selected.script)
+    clearDirtyTracking()
     collectgarbage()
 end
 
@@ -128,8 +272,6 @@ function Controller.prevPage()
     Controller.reload()
 end
 
---- Move the main-menu selection, clamped rather than wrapped -- the menu is a
---- list, the page ring is a ring, and they have always behaved differently.
 function Controller.selectMenuEntry(inc)
     Controller.currentPage = clipValue(Controller.currentPage + inc, 1, #Controller.PageFiles)
 end
@@ -155,11 +297,13 @@ function Controller.confirm(script)
     collectgarbage()
 end
 
---- Accepting a confirmation hands its init step back to the init state, which
---- runs it frame by frame until it reports done.
 function Controller.confirmAccept()
+    if mspClearTxQ then
+        mspClearTxQ()
+    end
     Controller.state = status.init
     init = Controller.Page.init
+    Controller.resetBoardInfoCache()
     Controller.reload()
 end
 
@@ -173,15 +317,11 @@ end
 -- Init
 -- ============================================================================
 
---- What the init screen should say. Read before initStep so the renderer shows
---- the phase that has just finished, which is the order the single-function
---- version drew in.
 function Controller.initText()
     init = init or loader("ui_init.lua")
     return init.t
 end
 
---- One frame of the connect handshake. True once the tool is ready to run.
 function Controller.initStep()
     init = init or loader("ui_init.lua")
     if not init.f() then
@@ -201,7 +341,7 @@ end
 
 function Controller.savePage()
     local Page = Controller.Page
-    if not Page.values or not Page.write then
+    if not Page or not Page.values or not Page.write then
         return
     end
     local payload = Page.values
@@ -220,6 +360,12 @@ end
 
 function Controller.reboot()
     protocol.mspRead(uiMsp.reboot)
+    Controller.fcVersion.loaded = false
+    Controller.fcVersion.str = nil
+    Controller.fcVersion.lastPollTS = 0
+    Controller.fcStatus.loaded = false
+    Controller.fcStatus.lastRxTS = 0
+    Controller.fcStatus.lastPollTS = 0
     Controller.reload()
 end
 
@@ -227,13 +373,10 @@ local function eepromWrite()
     protocol.mspRead(uiMsp.eepromWrite)
 end
 
---- True once a save has been resent at least once, which the renderer says out
---- loud so a slow link does not look like a hang.
 function Controller.retrying()
     return saveRetries > 0
 end
 
---- Give up or resend a save that has not been acknowledged in time.
 function Controller.tickSaving()
     if not Controller.saving then
         return
@@ -249,13 +392,6 @@ function Controller.tickSaving()
     end
 end
 
---- What the flight controller can be asked to do, as against what the page in
---- front of you can. None of these read or write the open page, which is why
---- the LVGL renderer lists them on the main menu instead of behind a per-page
---- menu; the lcd renderer offers them in its popup, from either screen.
----
---- `t` is the label a 128x64 screen has room for. `title` is the same action
---- spelled out, for a renderer with the width to say it.
 function Controller.fcActions()
     local actions = {}
     actions[#actions + 1] = { t = "reboot", title = "Reboot FC", f = Controller.reboot }
@@ -278,7 +414,7 @@ function Controller.fcActions()
     if apiVersion >= 1.44 then
         actions[#actions + 1] = {
             t = "board info",
-            title = "Download Board Info",
+            title = "Read Board Info",
             f = function()
                 Controller.confirm("CONFIRM/pwm.lua")
             end,
@@ -287,10 +423,6 @@ function Controller.fcActions()
     return actions
 end
 
---- What the open page itself offers besides saving, e.g. erasing the blackbox
---- flash. A page declares these as `actions(Page)`, returning entries with a
---- `confirm` script, so a destructive action always goes through a
---- confirmation screen. Empty until the page has loaded.
 function Controller.pageActions()
     local Page = Controller.Page
     local actions = {}
@@ -311,9 +443,6 @@ function Controller.pageActions()
     return actions
 end
 
---- The popup menu's contents. Which entries exist depends on the API version
---- and on whether a page is open, both of which are this side of the split;
---- where the box is drawn is not.
 function Controller.menuActions()
     local actions = {}
     if Controller.state == status.pages then
@@ -337,40 +466,31 @@ end
 -- Fields
 -- ============================================================================
 
---- A field is editable when the FC has actually sent the bytes behind it. The
---- last of them is the one to test: a partial reply leaves the tail nil.
 function Controller.isFieldEditable(f)
     local Page = Controller.Page
     return Page ~= nil and Page.values ~= nil and f.vals ~= nil and Page.values[f.vals[#f.vals]] ~= nil and not f.ro
 end
 
---- Set a field and write the result back into Page.values, which stays the
---- single source of truth for the save path. The slots are not strictly
---- bytes, and masking them would break things: a field with one vals entry
---- keeps its whole value in that slot (vtx's Frequency, 5000-5999, which its
---- page splits into bytes itself in preSave), and a multi-byte field leaves
---- slot idx holding the value shifted down 8*(idx-1) bits -- the transport
---- bands every byte to 0xFF as it buffers, and rates' lshift+bor readback is
---- exact on the overlapped form. The value itself is clipped to the field's
---- range and snapped to its step, so a widget that hands over an arbitrary
---- number cannot put the page out of range.
 function Controller.setFieldValue(f, value)
     local Page = Controller.Page
     local scale = f.scale or 1
     local mult = f.mult or 1
+    local step = math.abs(mult)
     f.value = clipValue(value, (f.min or 0) / scale, (f.max or 255) / scale)
-    f.value = math.floor(f.value * scale / mult + 0.5) * mult / scale
+    f.value = math.floor(f.value * scale / step + 0.5) * step / scale
     for idx = 1, #f.vals do
         Page.values[f.vals[idx]] = bit32.rshift(math.floor(f.value * scale + 0.5), (idx - 1) * 8)
     end
     if f.upd and Page.values then
         f.upd(Page)
+        if Page.title == "OSD Elements" and Page.fields[1] == f then
+            Controller.snapshotClean()
+        end
     end
 end
 
---- Step a field by one detent in either direction.
 function Controller.incFieldValue(f, inc)
-    Controller.setFieldValue(f, f.value + inc * (f.mult or 1) / (f.scale or 1))
+    Controller.setFieldValue(f, (f.value or 0) + inc * (f.mult or 1) / (f.scale or 1))
 end
 
 function Controller.postEdit(f)
@@ -380,11 +500,156 @@ function Controller.postEdit(f)
 end
 
 -- ============================================================================
--- MSP
+-- MSP & Dashboard status polling
 -- ============================================================================
 
 function Controller.hasTelemetry()
     return getRSSI() ~= 0
+end
+
+function Controller.resetYawOffset()
+    local _, _, rawYaw = Controller.getAttitude(true)
+    Controller.attitude.yawOffset = rawYaw or 0
+end
+
+local function readTelemAttitude()
+    if not getFieldInfo or not getValue then return nil end
+    if attSensorCache == nil then
+        local rInfo = getFieldInfo("Roll")
+        local pInfo = getFieldInfo("Ptch")
+        local yInfo = getFieldInfo("Yaw")
+        attSensorCache = {
+            r = rInfo and rInfo.id or false,
+            p = pInfo and pInfo.id or false,
+            y = yInfo and yInfo.id or false,
+        }
+    end
+    if not attSensorCache.r or not attSensorCache.p then return nil end
+    local rv = getValue(attSensorCache.r)
+    local pv = getValue(attSensorCache.p)
+    local yv = attSensorCache.y and getValue(attSensorCache.y) or 0
+    if type(rv) ~= "number" or type(pv) ~= "number" then return nil end
+    -- EdgeTX CRSF attitude sensors are in radians
+    return rv * 57.29578, pv * 57.29578, (type(yv) == "number" and yv * 57.29578 or 0)
+end
+
+-- Returns rollDeg, pitchDeg, yawDeg, sourceTag ("MSP" | "TEL" | "WAIT")
+function Controller.getAttitude(rawYawMode)
+    local att = Controller.attitude
+    local off = rawYawMode and 0 or (att.yawOffset or 0)
+    if att.loaded and (getTime() - att.lastRxTS) < 200 then
+        return att.roll, att.pitch, att.yaw - off, "MSP"
+    end
+    if Controller.hasTelemetry() then
+        local tr, tp, ty = readTelemAttitude()
+        if tr ~= nil then
+            return tr, tp, ty - off, "TEL"
+        end
+    end
+    return att.roll, att.pitch, att.yaw - off, att.loaded and "MSP" or "WAIT"
+end
+
+-- Returns true only when FC status is fresh, telemetry is active, and craft is disarmed
+function Controller.isArmedKnownSafe()
+    local st = Controller.fcStatus
+    if not Controller.hasTelemetry() or not st or not st.loaded or st.armed then
+        return false
+    end
+    if not st.lastRxTS or st.lastRxTS <= 0 then
+        return false
+    end
+    return (getTime() - st.lastRxTS) < 400
+end
+
+-- Keeps MSP_STATUS_EX armed state fresh across mainMenu, pages, and confirm screens.
+-- Sends only when no page read or save is in progress.
+function Controller.pollArmedStatus()
+    if Controller.saving or not Controller.hasTelemetry() then
+        return
+    end
+    if Controller.state ~= status.mainMenu and Controller.state ~= status.pages and Controller.state ~= status.confirm then
+        return
+    end
+    if Controller.Page and Controller.Page.read and not Controller.Page.values then
+        return
+    end
+    local now = getTime()
+    local st = Controller.fcStatus
+    if st.lastPollTS == 0 or (now - st.lastPollTS) >= 150 then
+        st.lastPollTS = now
+        protocol.mspRead(uiMsp.statusEx)
+    end
+end
+
+-- Fetches MSP_FC_VERSION once, then alternates MSP_STATUS_EX (~0.7 Hz) and MSP_ATTITUDE (~8 Hz)
+function Controller.pollDashboardStatus()
+    if Controller.state ~= status.mainMenu or Controller.Page ~= nil or not Controller.hasTelemetry() then
+        return
+    end
+    local now = getTime()
+    local fv = Controller.fcVersion
+    local st = Controller.fcStatus
+    local att = Controller.attitude
+    if not fv.loaded and (fv.lastPollTS == 0 or (now - fv.lastPollTS) >= 60) then
+        fv.lastPollTS = now
+        att.lastPollTS = now
+        protocol.mspRead(uiMsp.fcVersion)
+    elseif st.lastPollTS == 0 or (now - st.lastPollTS) >= 150 then
+        st.lastPollTS = now
+        att.lastPollTS = now
+        protocol.mspRead(uiMsp.statusEx)
+    elseif att.lastPollTS == 0 or (now - att.lastPollTS) >= 12 then
+        att.lastPollTS = now
+        protocol.mspRead(uiMsp.attitude)
+    end
+end
+
+local function parseFcVersion(rx_buf)
+    if #rx_buf < 3 then return end
+    local fv = Controller.fcVersion
+    local maj = rx_buf[1] or 0
+    local min = rx_buf[2] or 0
+    local pat = rx_buf[3] or 0
+    -- Betaflight CalVer (2025.12+, 2026.x+) encodes major as (year - 2000)
+    if maj >= 25 then
+        maj = maj + 2000
+    end
+    fv.major  = maj
+    fv.minor  = min
+    fv.patch  = pat
+    fv.str    = string.format("%d.%d.%d", maj, min, pat)
+    fv.loaded = true
+end
+
+local function readS16(buf, idx)
+    local v = bit32.bor(buf[idx] or 0, bit32.lshift(buf[idx + 1] or 0, 8))
+    if v >= 32768 then v = v - 65536 end
+    return v
+end
+
+local function parseAttitude(rx_buf)
+    if #rx_buf < 6 then return end
+    local att = Controller.attitude
+    att.roll     = readS16(rx_buf, 1) / 10.0
+    att.pitch    = readS16(rx_buf, 3) / 10.0
+    att.yaw      = readS16(rx_buf, 5)
+    att.loaded   = true
+    att.lastRxTS = getTime()
+end
+
+local function parseStatusEx(rx_buf)
+    if #rx_buf < 15 then return end
+    local st = Controller.fcStatus
+    st.cycleTime       = bit32.bor(rx_buf[1] or 0, bit32.lshift(rx_buf[2] or 0, 8))
+    st.i2cErrors       = bit32.bor(rx_buf[3] or 0, bit32.lshift(rx_buf[4] or 0, 8))
+    st.sensors         = bit32.bor(rx_buf[5] or 0, bit32.lshift(rx_buf[6] or 0, 8))
+    st.armed           = bit32.btest(rx_buf[7] or 0, 1)
+    st.pidProfile      = (rx_buf[11] or 0) + 1
+    st.cpuLoad         = bit32.bor(rx_buf[12] or 0, bit32.lshift(rx_buf[13] or 0, 8))
+    st.pidProfileCount = rx_buf[14] or 3
+    st.rateProfile     = (rx_buf[15] or 0) + 1
+    st.loaded          = true
+    st.lastRxTS        = getTime()
 end
 
 local function requestPage()
@@ -395,14 +660,8 @@ local function requestPage()
     end
 end
 
---- The field values as they stood before the reply being processed. Kept and
---- refilled rather than built per reply: every page read passes through here,
---- including on radios with little enough heap that the COMPILE pass exists.
 local prevValues = {}
 
---- Whether the reply just applied moved anything the page shows. `was` is the
---- field count it was taken at, since the refused-read notice replaces the
---- fields outright.
 local function valuesChanged(Page, was)
     if #Page.fields ~= was then
         return true
@@ -416,19 +675,28 @@ local function valuesChanged(Page, was)
 end
 
 local function processMspReply(cmd, rx_buf, err)
+    if cmd == uiMsp.fcVersion and rx_buf and not err then
+        parseFcVersion(rx_buf)
+        return
+    end
+    if cmd == uiMsp.attitude and rx_buf and not err then
+        parseAttitude(rx_buf)
+        return
+    end
+    if cmd == uiMsp.statusEx and rx_buf and not err then
+        parseStatusEx(rx_buf)
+        -- Allow Profiles page (read == MSP_STATUS_EX) to receive its initial load,
+        -- but never let a background status poll overwrite its loaded/unsaved values.
+        if not (Controller.Page and Controller.Page.read == uiMsp.statusEx and Controller.Page.values == nil) then
+            return
+        end
+    end
+
     local Page = Controller.Page
     if not Page or not rx_buf then
         return
     elseif err and (cmd == Page.write or cmd == uiMsp.eepromWrite) then
-        -- The FC refused the write -- an armed flight controller refuses
-        -- MSP_EEPROM_WRITE, for one. The reply still carries a buffer, so
-        -- without this it would walk the branches below and finish the save
-        -- as if it had worked: an eeprom write issued for a settings write
-        -- that did not happen, or values re-read -- from RAM the eeprom
-        -- write never committed -- and shown as saved. Doing nothing here
-        -- leaves `saving` standing, so tickSaving() resends the save and,
-        -- if the FC keeps refusing, gives up the same way it does when the
-        -- reply never arrives at all.
+        -- Write refused (e.g. craft armed); tickSaving will retry
     elseif cmd == Page.write then
         if Page.eepromWrite then
             eepromWrite()
@@ -437,24 +705,21 @@ local function processMspReply(cmd, rx_buf, err)
         end
     elseif cmd == uiMsp.eepromWrite then
         if Page.reboot then
-            -- A reboot invalidates everything the page was built from, down to
-            -- which pages exist, so that one does start over.
             Controller.reboot()
         else
             Controller.refreshValues()
         end
     elseif cmd == Page.read and err then
-        -- The FC refused the command; asking again gets the same answer.
-        -- Clearing `read` stops the retry loop, and doubles as the sign that
-        -- this page is as loaded as it will ever be.
         Page.read = nil
         Page.fields = { { x = 6, y = radio.yMinLimit, value = "", ro = true } }
         Page.labels = { { x = 6, y = radio.yMinLimit, t = "N/A" } }
-        -- The fields a renderer is holding have just been replaced wholesale,
-        -- which no comparison of values would show.
+        clearDirtyTracking()
         Controller.valuesRev = Controller.valuesRev + 1
     elseif cmd == Page.read and #rx_buf > 0 then
         Page.values = rx_buf
+        if cmd == uiMsp.statusEx then
+            parseStatusEx(rx_buf)
+        end
         local was = #Page.fields
         for i = 1, was do
             prevValues[i] = Page.fields[i].value
@@ -480,28 +745,26 @@ local function processMspReply(cmd, rx_buf, err)
         if Page.postLoad then
             Page.postLoad(Page)
         end
-        -- Compared here rather than field by field above, because above is not
-        -- where a page's values are finished: pos_osd declares `vals` that the
-        -- loop reads nonsense out of and postLoad then replaces with the
-        -- element the user is actually on. What the widgets show is what is
-        -- left standing after postLoad, so that is what is worth comparing.
+        -- Initialize derived tables (e.g. pwm.lua kHz tables, vtx.lua powerTable)
+        for i = 1, #Page.fields do
+            local f = Page.fields[i]
+            if f.upd and Page.values then
+                f.upd(Page)
+            end
+        end
+        Controller.snapshotClean()
         if valuesChanged(Page, was) then
             Controller.valuesRev = Controller.valuesRev + 1
         end
     end
 end
 
---- Ask for the open page's values if we do not have them yet. Skipped while a
---- save is in flight, so a retry is never raced by a fresh read.
 function Controller.requestPageIfNeeded()
     if not Controller.Page.values and not Controller.saving then
         requestPage()
     end
 end
 
---- Drain one frame of the link. Called last in every frame, from the renderer,
---- because the reply it dispatches may replace Controller.Page and the frame
---- that is being drawn must not see that happen halfway through.
 function Controller.tick()
     mspProcessTxQ()
     processMspReply(mspPollReply())

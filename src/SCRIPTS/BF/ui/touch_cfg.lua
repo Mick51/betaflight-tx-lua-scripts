@@ -1,5 +1,5 @@
--- Betaflight Configurator PC-Style Touch + Rotary UI for RadioMaster TX15 (480x320)
--- v4: Live 3D Drone (Gyro/Acc check) + Inline Draggable Sliders for PIDs & Filters
+-- Betaflight Configurator-Style Touch + Rotary UI (multi-resolution colour LCD)
+-- Live 3D Drone (Gyro/Acc check) + Inline Draggable Sliders for PIDs & Filters
 local loader = assert(loadScript("loader.lua"))()
 
 local Controller = loader("controller.lua")
@@ -20,9 +20,27 @@ local hitBoxes = {}          -- Interactive targets registered each frame
 local focusIdx = 0           -- Rotary wheel focus index (0 = touch mode)
 local editField = nil        -- Active bottom precision editor field
 local editMeta = nil         -- { title, color, mode = "num" | "choice" }
-local editOrigVal = nil      -- Value before opening editor (for stick Cancel)
+local editOrigVal = nil      -- Value before opening editor
+local editSnapshot = nil     -- Full page + VTX prev* snapshot taken when editor opens
+local choicePage = 1         -- Current page in multi-page choice picker
 
--- Radio stick navigation state (uses logical ele / ail / rud; never reads thr)
+-- Optional radio stick navigation (OFF by default; uses Pitch/Roll only, never Yaw or Throttle)
+local stickNavEnabled = false
+local function loadStickNavPref()
+    local f = io.open("/SCRIPTS/BF/sticknav.cfg", "r")
+    local v = f and io.read(f, 1)
+    if f then io.close(f) end
+    stickNavEnabled = (v == "1")
+end
+local function saveStickNavPref(enabled)
+    stickNavEnabled = enabled and true or false
+    local f = io.open("/SCRIPTS/BF/sticknav.cfg", "w")
+    if f then
+        io.write(f, stickNavEnabled and "1" or "0")
+        io.close(f)
+    end
+end
+loadStickNavPref()
 local STICK_TH      = 550    -- Activation threshold (out of +-1024)
 local STICK_REL     = 240    -- Center release hysteresis
 local STICK_FAST    = 880    -- Full deflection for faster numeric repeat
@@ -116,6 +134,7 @@ local lastTouchX = 0
 local lastTouchY = 0
 local activeSlider = nil     -- { field, x, w, minV, maxV, isInline, title, color, unit }
 local activeSliderOrigVal = nil
+local activeSliderSnap = nil
 local contentClipTop = 38
 local contentClipBottom = 320
 
@@ -263,7 +282,9 @@ end
 
 local function focusableList()
     local minL = 1
-    if pendingConfirm then
+    if menuOpen then
+        minL = 9
+    elseif pendingConfirm then
         minL = 6
     elseif pendingNav or Controller.state == status.confirm then
         minL = 5
@@ -296,11 +317,11 @@ local CATEGORY_DEFS = {
     { id = "dash",     label = "Setup 3D", color = T.BF_ORANGE },
     { id = "pids",     label = "PIDs",     color = T.COL_ROLL  },
     { id = "rates",    label = "Rates",    color = T.COL_CYAN  },
-    { id = "filters",  label = "Filtres",  color = T.COL_AMBER },
-    { id = "profiles", label = "Profils",  color = T.COL_OK    },
+    { id = "filters",  label = "Filters",  color = T.COL_AMBER },
+    { id = "profiles", label = "Profiles",  color = T.COL_OK    },
     { id = "vtx",      label = "VTX/OSD",  color = T.COL_PURPLE },
-    { id = "sys",      label = "Systeme",  color = T.COL_YAW   },
-    { id = "tools",    label = "Outils",   color = T.COL_SLATE },
+    { id = "sys",      label = "System",  color = T.COL_YAW   },
+    { id = "tools",    label = "Tools",   color = T.COL_SLATE },
 }
 
 local SHORT_TITLES = {
@@ -312,7 +333,7 @@ local SHORT_TITLES = {
     ["Filters 2"]          = "Filt. 2",
     ["VTX Settings"]       = "VTX",
     ["OSD Elements"]       = "OSD",
-    ["System / Motor"]     = "Moteur",
+    ["System / Motor"]     = "Motor",
     ["Battery"]            = "Batt",
     ["Receiver"]           = "RX",
     ["Failsafe"]           = "Failsafe",
@@ -320,7 +341,7 @@ local SHORT_TITLES = {
     ["GPS PIDs"]           = "GPS PID",
     ["Trim Accelerometer"] = "Acc",
     ["Blackbox"]           = "BBox",
-    ["Profiles"]           = "Profils",
+    ["Profiles"]           = "Profiles",
     ["Rates"]              = "Rates",
 }
 
@@ -444,7 +465,60 @@ local function isOsdSelectorField(f)
     return Page ~= nil and Page.title == "OSD Elements" and Page.fields and Page.fields[1] == f
 end
 
-local function confirmFieldChange(f, title, oldVal, newVal, accentCol, unitSuffix)
+-- Snapshot / restore full Page state (raw values, field values, and VTX prev* trackers)
+-- so Cancel cleanly reverts multi-step VTX frequency/band/channel changes.
+local function snapshotPageState(Page)
+    if not Page then return nil end
+    local snap = {
+        page = Page,
+        values = nil,
+        fieldValues = {},
+        prevBandVal = Page.prevBandVal,
+        prevChanVal = Page.prevChanVal,
+        prevFreqVal = Page.prevFreqVal,
+        lastFreqUpdTS = Page.lastFreqUpdTS,
+        freqModCounter = Page.freqModCounter,
+    }
+    if Page.values then
+        snap.values = {}
+        for k, v in pairs(Page.values) do
+            snap.values[k] = v
+        end
+    end
+    if Page.fields then
+        for i = 1, #Page.fields do
+            snap.fieldValues[i] = Page.fields[i].value
+        end
+    end
+    return snap
+end
+
+local function restorePageState(snap)
+    local Page = Controller.Page
+    if not snap or not Page or Page ~= snap.page then return end
+    if snap.values and Page.values then
+        for k in pairs(Page.values) do
+            Page.values[k] = nil
+        end
+        for k, v in pairs(snap.values) do
+            Page.values[k] = v
+        end
+    end
+    if Page.fields then
+        for i = 1, #Page.fields do
+            if snap.fieldValues[i] ~= nil then
+                Page.fields[i].value = snap.fieldValues[i]
+            end
+        end
+    end
+    if snap.prevBandVal ~= nil then Page.prevBandVal = snap.prevBandVal end
+    if snap.prevChanVal ~= nil then Page.prevChanVal = snap.prevChanVal end
+    if snap.prevFreqVal ~= nil then Page.prevFreqVal = snap.prevFreqVal end
+    if snap.lastFreqUpdTS ~= nil then Page.lastFreqUpdTS = snap.lastFreqUpdTS end
+    if snap.freqModCounter ~= nil then Page.freqModCounter = snap.freqModCounter end
+end
+
+local function confirmFieldChange(f, title, oldVal, newVal, accentCol, unitSuffix, oldSnap, newSnap)
     if not f or oldVal == newVal then return end
     if isOsdSelectorField(f) then
         Controller.setFieldValue(f, newVal)
@@ -454,22 +528,31 @@ local function confirmFieldChange(f, title, oldVal, newVal, accentCol, unitSuffi
     local suf = unitSuffix or ""
     local oldStr = formatValForField(f, oldVal) .. suf
     local newStr = formatValForField(f, newVal) .. suf
-    -- Keep field at oldVal until user explicitly confirms
-    if f.value ~= oldVal and oldVal ~= nil then
+    -- Keep page at pre-edit state until user explicitly confirms
+    if oldSnap then
+        restorePageState(oldSnap)
+    elseif f.value ~= oldVal and oldVal ~= nil then
         Controller.setFieldValue(f, oldVal)
     end
     openConfirm({
-        title  = "CONFIRMER MODIFICATION",
-        label  = title or f.t or "Parametre",
+        title  = "CONFIRM CHANGE",
+        label  = title or f.t or "Setting",
         detail = oldStr .. "  -->  " .. newStr,
         color  = accentCol or T.COL_AMBER,
-        okText = "CONFIRMER",
+        okText = "CONFIRM",
         onOk   = function()
-            Controller.setFieldValue(f, newVal)
+            if newSnap then
+                restorePageState(newSnap)
+            else
+                Controller.setFieldValue(f, newVal)
+            end
             Controller.postEdit(f)
         end,
         onCancel = function()
-            if oldVal ~= nil then
+            if oldSnap then
+                restorePageState(oldSnap)
+                Controller.postEdit(f)
+            elseif oldVal ~= nil then
                 Controller.setFieldValue(f, oldVal)
                 Controller.postEdit(f)
             end
@@ -479,14 +562,20 @@ end
 
 local function closeEditor(cancelRestore)
     if editField then
-        if cancelRestore and editOrigVal ~= nil then
-            Controller.setFieldValue(editField, editOrigVal)
+        if cancelRestore then
+            if editSnapshot then
+                restorePageState(editSnapshot)
+            elseif editOrigVal ~= nil then
+                Controller.setFieldValue(editField, editOrigVal)
+            end
         end
         Controller.postEdit(editField)
     end
     editField = nil
     editMeta = nil
     editOrigVal = nil
+    editSnapshot = nil
+    choicePage = 1
     focusIdx = 0
     lockAllSticks()
 end
@@ -495,12 +584,14 @@ local function commitNumericEditor()
     if not editField then return end
     local f = editField
     local origVal = editOrigVal
+    local origSnap = editSnapshot
     local newVal = f.value
-    local title = (editMeta and editMeta.title) or f.t or "Parametre"
+    local newSnap = snapshotPageState(Controller.Page)
+    local title = (editMeta and editMeta.title) or f.t or "Setting"
     local col = (editMeta and editMeta.color) or T.COL_AMBER
     if origVal ~= nil and newVal ~= origVal and not isOsdSelectorField(f) then
         closeEditor(true)
-        confirmFieldChange(f, title, origVal, newVal, col)
+        confirmFieldChange(f, title, origVal, newVal, col, nil, origSnap, newSnap)
     else
         closeEditor(false)
     end
@@ -680,18 +771,32 @@ end
 local function activateField(f, title, accentCol)
     if not Controller.isFieldEditable(f) then return end
     if isToggle(f) then
+        local oldSnap = snapshotPageState(Controller.Page)
         local ov = f.value or 0
         local nv = (ov == 1) and 0 or 1
-        confirmFieldChange(f, title or f.t or "Option", ov, nv, accentCol)
+        confirmFieldChange(f, title or f.t or "Option", ov, nv, accentCol, nil, oldSnap, nil)
         return
     end
     editField = f
     editOrigVal = f.value
+    editSnapshot = snapshotPageState(Controller.Page)
+    choicePage = 1
     editMeta = {
-        title = title or f.t or "Parametre",
+        title = title or f.t or "Setting",
         color = accentCol or T.BF_ORANGE,
         mode = isDenseTable(f) and "choice" or "num",
     }
+    if editMeta.mode == "choice" and f.table then
+        local base = f.min or 0
+        local totalOpts = (f.max or base) - base + 1
+        local cols = (totalOpts <= 4) and 2 or 3
+        local maxRows = math.max(1, math.floor((math.min(T.H - T.HEADER_H - 16, 260) - 74 + 6) / 40))
+        local perPage = cols * maxRows
+        local selIdx = (f.value or base) - base + 1
+        if selIdx >= 1 and perPage > 0 then
+            choicePage = math.floor((selIdx - 1) / perPage) + 1
+        end
+    end
     focusIdx = (editMeta.mode == "choice") and 1 or 0
     lockAllSticks()
     local Page = Controller.Page
@@ -740,7 +845,7 @@ local function drawInlineSliderTrack(tx, ty, tw, th, f, fillCol, centerMark, edi
     if editable then
         local cfg = {
             field = f, x = tx, w = tw, minV = minV, maxV = maxV, snap = snapStep,
-            isInline = true, title = sliderTitle or f.t or "Reglage", color = fillCol, unit = unitSuffix,
+            isInline = true, title = sliderTitle or f.t or "Setting", color = fillCol, unit = unitSuffix,
         }
         addHit(tx, ty - 2, tw, th + 4, function(px)
             applySliderAtX(cfg, px)
@@ -793,16 +898,20 @@ local function drawSliderCard(x, y, cw, title, f, accentCol, opts)
         local stepInc = opts.stepInc or 1
         local unitSuf = opts.unit or ""
         addHit(bxL, sy, btnW, sh, function()
+            local oldSnap = snapshotPageState(Controller.Page)
             local ov = f.value
             Controller.incFieldValue(f, -stepInc)
             local nv = f.value
-            confirmFieldChange(f, title, ov, nv, effCol, unitSuf)
+            local newSnap = snapshotPageState(Controller.Page)
+            confirmFieldChange(f, title, ov, nv, effCol, unitSuf, oldSnap, newSnap)
         end, 1, false)
         addHit(bxR, sy, btnW, sh, function()
+            local oldSnap = snapshotPageState(Controller.Page)
             local ov = f.value
             Controller.incFieldValue(f, stepInc)
             local nv = f.value
-            confirmFieldChange(f, title, ov, nv, effCol, unitSuf)
+            local newSnap = snapshotPageState(Controller.Page)
+            confirmFieldChange(f, title, ov, nv, effCol, unitSuf, oldSnap, newSnap)
         end, 1, false)
     end
 
@@ -851,10 +960,10 @@ local function drawDashboard(x, topY, bottomY)
             T.card(rx, y, rw, topH, stCol)
 
             -- Armed / Disarmed / Offline badge
-            local stTxt = "HORS LIGNE"
+            local stTxt = "OFFLINE"
             if telem then
                 if not st.loaded then stTxt = "SYNC..."
-                else stTxt = st.armed and "ARME" or "DESARME" end
+                else stTxt = st.armed and "ARMED" or "DISARMED" end
             end
             T.badge(rx + 8, y + 4, rw - 14, 17, stTxt, stCol, T.TXT_DARK, T.FL_SML)
 
@@ -889,12 +998,12 @@ local function drawDashboard(x, topY, bottomY)
             end
 
             -- Setup Action Buttons right beside 3D Drone (24px tall each!)
-            T.button(rx + 8, y + 100, rw - 14, 24, "Reset Axe Z", T.BG_BTN, T.COL_CYAN, T.TXT_MAIN, nil, T.FL_SML)
+            T.button(rx + 8, y + 100, rw - 14, 24, "Reset Z axis", T.BG_BTN, T.COL_CYAN, T.TXT_MAIN, nil, T.FL_SML)
             addHit(rx + 8, y + 100, rw - 14, 24, function()
                 Controller.resetYawOffset()
             end, 1)
 
-            T.button(rx + 8, y + 128, rw - 14, 24, "Calibrer Acc", T.BG_BTN, T.BF_ORANGE, T.TXT_MAIN, nil, T.FL_SML)
+            T.button(rx + 8, y + 128, rw - 14, 24, "Calibrate Acc", T.BG_BTN, T.BF_ORANGE, T.TXT_MAIN, nil, T.FL_SML)
             addHit(rx + 8, y + 128, rw - 14, 24, function()
                 if not Controller.saving then
                     Controller.confirm("CONFIRM/acc_cal.lua")
@@ -914,14 +1023,14 @@ local function drawDashboard(x, topY, bottomY)
 
     local shortcuts = {
         {
-            lbl = "Sliders PID", col = T.BF_ORANGE,
+            lbl = "PID sliders", col = T.BF_ORANGE,
             fn = function()
                 if pidSlidersIdx then openPageIndex(pidSlidersIdx, "pid", "pids")
                 else selectCategory("pids") end
             end,
         },
         {
-            lbl = "Sliders Filtres", col = T.COL_AMBER,
+            lbl = "Filter sliders", col = T.COL_AMBER,
             fn = function()
                 if pidSlidersIdx then openPageIndex(pidSlidersIdx, "filter", "filters")
                 else selectCategory("filters") end
@@ -935,7 +1044,7 @@ local function drawDashboard(x, topY, bottomY)
             end,
         },
         {
-            lbl = "Courbe Rates", col = T.COL_CYAN,
+            lbl = "Rate curve", col = T.COL_CYAN,
             fn = function() selectCategory("rates") end,
         },
     }
@@ -1029,7 +1138,7 @@ local function drawSimplifiedSliders(x, topY, bottomY, Page)
             T.text(x + 10, y + 8, "GYRO FILTER SLIDER", T.COL_CYAN, T.FL_SML)
             local tw = 64
             local tx = x + cw - tw - 8
-            T.badge(tx, y + 5, tw, 20, gyroOn and "ACTIF" or "OFF", gyroOn and T.COL_OK or T.BG_TRACK, gyroOn and T.TXT_DARK or T.TXT_MUTED, T.FL_SML)
+            T.badge(tx, y + 5, tw, 20, gyroOn and "ACTIVE" or "OFF", gyroOn and T.COL_OK or T.BG_TRACK, gyroOn and T.TXT_DARK or T.TXT_MUTED, T.FL_SML)
             if Controller.isFieldEditable(f[10]) then
                 addHit(x, y, cw, gh, function()
                     confirmFieldChange(f[10], "Gyro Filter Slider", gyroOn and 1 or 0, gyroOn and 0 or 1, T.COL_CYAN)
@@ -1043,9 +1152,9 @@ local function drawSimplifiedSliders(x, topY, bottomY, Page)
         if y + sh1 > topY and y < bottomY then
             drawSliderCard(x, y, cw, "Gyro Filter Multiplier", f[11], T.COL_CYAN, {
                 centerMark = 1.0,
-                leftHint = "<< Plus filtre",
+                leftHint = "<< More filter",
                 centerHint = "1.00",
-                rightHint = "Moins filtre >>",
+                rightHint = "Less filter >>",
                 warnHigh = 1.45,
                 dimmed = not gyroOn,
             })
@@ -1058,7 +1167,7 @@ local function drawSimplifiedSliders(x, topY, bottomY, Page)
             T.text(x + 10, y + 8, "D-TERM FILTER SLIDER", T.COL_AMBER, T.FL_SML)
             local tw = 64
             local tx = x + cw - tw - 8
-            T.badge(tx, y + 5, tw, 20, dOn and "ACTIF" or "OFF", dOn and T.COL_OK or T.BG_TRACK, dOn and T.TXT_DARK or T.TXT_MUTED, T.FL_SML)
+            T.badge(tx, y + 5, tw, 20, dOn and "ACTIVE" or "OFF", dOn and T.COL_OK or T.BG_TRACK, dOn and T.TXT_DARK or T.TXT_MUTED, T.FL_SML)
             if Controller.isFieldEditable(f[12]) then
                 addHit(x, y, cw, gh, function()
                     confirmFieldChange(f[12], "D-Term Filter Slider", dOn and 1 or 0, dOn and 0 or 1, T.COL_AMBER)
@@ -1071,9 +1180,9 @@ local function drawSimplifiedSliders(x, topY, bottomY, Page)
         if y + sh1 > topY and y < bottomY then
             drawSliderCard(x, y, cw, "D-Term Filter Multiplier", f[13], T.COL_AMBER, {
                 centerMark = 1.0,
-                leftHint = "<< Plus filtre",
+                leftHint = "<< More filter",
                 centerHint = "1.00",
-                rightHint = "Moins filtre >>",
+                rightHint = "Less filter >>",
                 warnHigh = 1.45,
                 dimmed = not dOn,
             })
@@ -1083,7 +1192,7 @@ local function drawSimplifiedSliders(x, topY, bottomY, Page)
         -- Link to detailed filter curves
         local f1Idx = findPageByTitle("Filters 1")
         if f1Idx and y + 34 > topY and y < bottomY then
-            T.button(x, y, cw, 34, "Ouvrir courbes & filtres detailles (Filt. 1)", T.BG_CARD_ALT, T.COL_CYAN, T.TXT_MAIN, T.COL_CYAN, T.FL_SML)
+            T.button(x, y, cw, 34, "Open curves & detailed filters (Filt. 1)", T.BG_CARD_ALT, T.COL_CYAN, T.TXT_MAIN, T.COL_CYAN, T.FL_SML)
             addHit(x, y, cw, 34, function() openPageIndex(f1Idx, nil, "filters") end, 1)
         end
         y = y + 38
@@ -1097,7 +1206,7 @@ local function drawSimplifiedSliders(x, topY, bottomY, Page)
         local mh = 42
         if y + mh > topY and y < bottomY then
             T.card(x, y, cw, mh, modeDirty and T.COL_AMBER or T.BF_ORANGE, modeDirty and T.COL_AMBER or T.BORDER)
-            T.text(x + 10, y + 13, "Mode Sliders", modeDirty and T.COL_AMBER or T.TXT_MAIN, T.FL_SML)
+            T.text(x + 10, y + 13, "Slider mode", modeDirty and T.COL_AMBER or T.TXT_MAIN, T.FL_SML)
             local segNames = { "OFF", "RP", "RPY" }
             local segW = 62
             local segGap = 5
@@ -1110,7 +1219,7 @@ local function drawSimplifiedSliders(x, topY, bottomY, Page)
                 if Controller.isFieldEditable(f[1]) then
                     addHit(sx, y + 7, segW, 28, function()
                         if idx ~= modeVal then
-                            confirmFieldChange(f[1], "Mode Sliders PID", modeVal, idx, T.BF_ORANGE)
+                            confirmFieldChange(f[1], "PID slider mode", modeVal, idx, T.BF_ORANGE)
                         end
                     end, 1)
                 end
@@ -1120,12 +1229,12 @@ local function drawSimplifiedSliders(x, topY, bottomY, Page)
 
         -- Master Multiplier first (Hero BF Orange slider!)
         local pidSliders = {
-            { field = f[9], title = "Master Multiplier",   col = T.BF_ORANGE,  l = "Doux",     c = "1.00", r = "Agressif", warn = 1.45 },
-            { field = f[2], title = "Damping (D Gains)",   col = T.COL_PURPLE, l = "Moins D",  c = "1.00", r = "Plus D",   warn = 1.50 },
-            { field = f[3], title = "Tracking (P&I)",      col = T.COL_CYAN,   l = "Souple",   c = "1.00", r = "Verrou",   warn = 1.50 },
-            { field = f[4], title = "Stick Resp. (FF)",    col = T.COL_OK,     l = "Fluide",   c = "1.00", r = "Vif",      warn = 1.60 },
+            { field = f[9], title = "Master Multiplier",   col = T.BF_ORANGE,  l = "Soft",     c = "1.00", r = "Aggressive", warn = 1.45 },
+            { field = f[2], title = "Damping (D Gains)",   col = T.COL_PURPLE, l = "Less D",  c = "1.00", r = "More D",   warn = 1.50 },
+            { field = f[3], title = "Tracking (P&I)",      col = T.COL_CYAN,   l = "Loose",   c = "1.00", r = "Locked",   warn = 1.50 },
+            { field = f[4], title = "Stick Resp. (FF)",    col = T.COL_OK,     l = "Smooth",   c = "1.00", r = "Snappy",      warn = 1.60 },
             { field = f[5], title = "Dynamic D (D Max)",   col = T.COL_PURPLE, l = "Min",      c = "1.00", r = "Max",      warn = 1.50 },
-            { field = f[6], title = "Drift / Wobble (I)",  col = T.COL_AMBER,  l = "Moins I",  c = "1.00", r = "Plus I",   warn = 1.50 },
+            { field = f[6], title = "Drift / Wobble (I)",  col = T.COL_AMBER,  l = "Less I",  c = "1.00", r = "More I",   warn = 1.50 },
             { field = f[7], title = "Pitch:Roll D",        col = T.COL_ROLL,   l = "Roll",     c = "1.00", r = "Pitch",    warn = 1.60 },
             { field = f[8], title = "Pitch:Roll P,I&FF",   col = T.COL_PITCH,  l = "Roll",     c = "1.00", r = "Pitch",    warn = 1.60 },
         }
@@ -1166,19 +1275,19 @@ local function drawTools(x, topY, bottomY)
     local ih = 78
     if y + ih > topY and y < bottomY then
         T.card(x, y, cw, ih, T.COL_CYAN)
-        T.text(x + 10, y + 5, "INFORMATIONS FC", T.COL_CYAN, T.FL_SML)
+        T.text(x + 10, y + 5, "FC INFORMATION", T.COL_CYAN, T.FL_SML)
         T.badge(x + cw - 72, y + 4, 64, 16, string.format("API %.2f", apiVersion or 0), T.BG_CARD_ALT, T.TXT_MAIN, T.FL_SML)
 
         -- Exact Betaflight firmware version (prominent BF Orange)
-        T.text(x + 10, y + 22, "Firmware :", T.TXT_MUTED, T.FL_SML)
+        T.text(x + 10, y + 22, "Firmware:", T.TXT_MUTED, T.FL_SML)
         T.text(x + 84, y + 20, Controller.firmwareLabel(), T.BF_ORANGE, T.FL_BOLD)
 
         -- Board name + Gyro sample rate
-        local bName = (board and board.boardName and board.boardName ~= "") and board.boardName or "Non telechargee"
+        local bName = (board and board.boardName and board.boardName ~= "") and board.boardName or "Not downloaded"
         if board and board.gyroSampleRateHz and board.gyroSampleRateHz > 0 then
             bName = bName .. string.format(" (%.1fkHz)", board.gyroSampleRateHz / 1000)
         end
-        T.text(x + 10, y + 42, "Carte :", T.TXT_MUTED, T.FL_SML)
+        T.text(x + 10, y + 42, "Board:", T.TXT_MUTED, T.FL_SML)
         T.text(x + 62, y + 42, bName, T.TXT_MAIN, T.FL_SML)
 
         -- Cycle time, I2C errors & MCU ID
@@ -1190,7 +1299,7 @@ local function drawTools(x, topY, bottomY)
             local shortId = string.sub(mcuId, -8)
             detail = (detail ~= "") and (detail .. " | MCU: " .. shortId) or ("MCU: " .. mcuId)
         end
-        if detail == "" then detail = "En attente des donnees FC..." end
+        if detail == "" then detail = "Waiting for FC data..." end
         T.text(x + 10, y + 59, detail, T.TXT_MUTED, T.FL_SML)
     end
     y = y + ih + 6
@@ -1198,7 +1307,7 @@ local function drawTools(x, topY, bottomY)
     -- 2. Maintenance Actions
     if y + 18 > topY and y < bottomY then
         T.fill(x, y + 2, 4, 13, T.BF_ORANGE)
-        T.text(x + 10, y + 2, "MAINTENANCE CONTROLEUR", T.BF_ORANGE, T.FL_SML)
+        T.text(x + 10, y + 2, "CONTROLLER MAINTENANCE", T.BF_ORANGE, T.FL_SML)
     end
     y = y + 20
 
@@ -1213,11 +1322,11 @@ local function drawTools(x, topY, bottomY)
                 if not Controller.saving then
                     if act.t == "reboot" then
                         openConfirm({
-                            title  = "CONFIRMER REBOOT",
-                            label  = "Redemarrer le controleur de vol ?",
-                            detail = "Le lien MSP sera coupe ~3s",
+                            title  = "CONFIRM REBOOT",
+                            label  = "Reboot the flight controller?",
+                            detail = "MSP link will drop for ~3s",
                             color  = T.COL_ERR,
-                            okText = "REDEMARRER",
+                            okText = "REBOOT",
                             onOk   = function() act.f() end,
                         })
                     else
@@ -1249,7 +1358,7 @@ local function drawPidSliderAxisCard(x, y, cw, axisName, colHeaders, fields)
     T.badge(x + 10, y + 4, 60, 17, axisName, axisCol, T.TXT_DARK, T.FL_SML)
     if axisDirty then
         T.fill(x + cw - 72, y + 9, 5, 5, T.COL_AMBER)
-        T.text(x + cw - 8, y + 5, "MODIFIE", T.COL_AMBER, bit32.bor(T.FL_SML, T.FL_RIGHT))
+        T.text(x + cw - 8, y + 5, "MODIFIED", T.COL_AMBER, bit32.bor(T.FL_SML, T.FL_RIGHT))
     end
 
     for c = 1, #fields do
@@ -1278,14 +1387,18 @@ local function drawPidSliderAxisCard(x, y, cw, axisName, colHeaders, fields)
         local sliderLbl = axisName .. " - " .. hdr
         if editable then
             addHit(bxL, ry + 1, btnW, 21, function()
+                local oldSnap = snapshotPageState(Controller.Page)
                 local ov = f.value
                 Controller.incFieldValue(f, -1)
-                confirmFieldChange(f, sliderLbl, ov, f.value, axisCol)
+                local newSnap = snapshotPageState(Controller.Page)
+                confirmFieldChange(f, sliderLbl, ov, f.value, axisCol, nil, oldSnap, newSnap)
             end, 1, false)
             addHit(bxR, ry + 1, btnW, 21, function()
+                local oldSnap = snapshotPageState(Controller.Page)
                 local ov = f.value
                 Controller.incFieldValue(f, 1)
-                confirmFieldChange(f, sliderLbl, ov, f.value, axisCol)
+                local newSnap = snapshotPageState(Controller.Page)
+                confirmFieldChange(f, sliderLbl, ov, f.value, axisCol, nil, oldSnap, newSnap)
             end, 1, false)
         end
 
@@ -1319,7 +1432,7 @@ local function drawAxisCard(x, y, cw, axisName, colHeaders, fields)
     T.badge(x + 10, y + 5, 62, 17, axisName, axisCol, T.TXT_DARK, T.FL_SML)
     if axisDirty then
         T.fill(x + cw - 72, y + 10, 6, 6, T.COL_AMBER)
-        T.text(x + cw - 8, y + 6, "MODIFIE", T.COL_AMBER, bit32.bor(T.FL_SML, T.FL_RIGHT))
+        T.text(x + cw - 8, y + 6, "MODIFIED", T.COL_AMBER, bit32.bor(T.FL_SML, T.FL_RIGHT))
     end
 
     local cols = #fields
@@ -1403,8 +1516,8 @@ local function drawSettingsPage(x, topY, bottomY)
 
     if not Page or not pageReady(Page) then
         T.card(x, topY + 24, cw, 68, T.BF_ORANGE)
-        T.text(x + math.floor(cw / 2), topY + 38, "Lecture des parametres FC...", T.BF_ORANGE, bit32.bor(T.FL_BOLD, T.FL_CENTER))
-        T.text(x + math.floor(cw / 2), topY + 62, "Communication MSP en cours",   T.TXT_MUTED, bit32.bor(T.FL_SML, T.FL_CENTER))
+        T.text(x + math.floor(cw / 2), topY + 38, "Reading FC settings...", T.BF_ORANGE, bit32.bor(T.FL_BOLD, T.FL_CENTER))
+        T.text(x + math.floor(cw / 2), topY + 62, "MSP communication in progress",   T.TXT_MUTED, bit32.bor(T.FL_SML, T.FL_CENTER))
         maxScroll = 0
         return
     end
@@ -1466,7 +1579,7 @@ local function drawSettingsPage(x, topY, bottomY)
             colHeaders = nil
         elseif #row.fields > 1 then
             local axisName = rowTitle(row)
-            if axisName == "" then axisName = "AXE" end
+            if axisName == "" then axisName = "AXIS" end
             if isPidPage then
                 local ch = 26 + #row.fields * 26 + 4
                 if y + ch > topY and y < bottomY then
@@ -1530,22 +1643,53 @@ end
 -- ============================================================================
 
 local menuOpen = false
+local uiSwitchedToLvgl = false
+local function saveUiPref(mode)
+    local f = io.open("/SCRIPTS/BF/ui.cfg", "w")
+    if f then
+        io.write(f, mode)
+        io.close(f)
+    end
+end
+
 local function drawLangMenu()
     hitBoxes = {}
-    local w, h = 260, 150
+    local hasLvgl = (lvgl ~= nil)
+    local w = math.min(280, T.W - 24)
+    local h = hasLvgl and 196 or 158
     local x, y = math.floor((T.W - w) / 2), math.floor((T.H - h) / 2)
-    T.card(x, y, w, h, nil, T.BORDER_HI)
-    local fr = T.gfx.lang == "fr"
-    T.text(x + 12, y + 10, fr and "Parametres - Langue" or "Settings - Language", T.TXT_MAIN, T.FL_BOLD)
-    local function item(iy, label, code)
-        local on = T.gfx.lang == code
-        T.button(x + 12, iy, w - 24, 34, label, on and T.BG_BTN_ACT or T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_BOLD)
-        addHit(x + 12, iy, w - 24, 34, function() T.gfx.save(code); menuOpen = false end, 9)
+    T.card(x, y, w, h, T.BF_ORANGE, T.BORDER_HI)
+    T.text(x + 12, y + 10, "Settings", T.TXT_MAIN, T.FL_BOLD)
+
+    local rowY = y + 36
+    local langLbl = (T.gfx.lang == "fr") and "Language: Francais" or "Language: English"
+    T.button(x + 12, rowY, w - 24, 32, langLbl, T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, T.COL_CYAN, T.FL_SML)
+    addHit(x + 12, rowY, w - 24, 32, function()
+        T.gfx.save(T.gfx.lang == "fr" and "en" or "fr")
+    end, 9)
+    rowY = rowY + 38
+
+    local stLbl = stickNavEnabled and "Stick nav: ON" or "Stick nav: OFF"
+    T.button(x + 12, rowY, w - 24, 32, stLbl, stickNavEnabled and T.BG_BTN_ACT or T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, stickNavEnabled and T.COL_AMBER or T.COL_SLATE, T.FL_SML)
+    addHit(x + 12, rowY, w - 24, 32, function()
+        saveStickNavPref(not stickNavEnabled)
+        stickBlockedByThr = false
+        lockAllSticks()
+    end, 9)
+    rowY = rowY + 38
+
+    if hasLvgl then
+        local uiLbl = uiSwitchedToLvgl and "UI: LVGL set (reopen tool)" or "UI: Use LVGL (reopen)"
+        T.button(x + 12, rowY, w - 24, 32, uiLbl, uiSwitchedToLvgl and T.BG_BTN_ACT or T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, T.COL_OK, T.FL_SML)
+        addHit(x + 12, rowY, w - 24, 32, function()
+            saveUiPref("lvgl")
+            uiSwitchedToLvgl = true
+        end, 9)
+        rowY = rowY + 38
     end
-    item(y + 40, "Francais", "fr")
-    item(y + 80, "English", "en")
-    addHit(x + 12, y + 120, w - 24, 24, function() menuOpen = false end, 9)
-    T.text(x + math.floor(w / 2), y + 124, fr and "Fermer" or "Close", T.TXT_MUTED, bit32.bor(T.FL_CENTER, T.FL_SML))
+
+    T.button(x + 12, rowY, w - 24, 28, "Close", T.BG_CARD, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_SML)
+    addHit(x + 12, rowY, w - 24, 28, function() menuOpen = false; focusIdx = 0 end, 9)
 end
 
 local function drawHeader()
@@ -1554,12 +1698,12 @@ local function drawHeader()
 
     T.badge(6, 6, 30, 24, "BF", T.BF_ORANGE, T.TXT_DARK, T.FL_BOLD)
 
-    local title = "BETAFLIGHT TX15"
+    local title = "BETAFLIGHT"
     if activeCat == "tools" then
-        title = "OUTILS FC"
+        title = "FC TOOLS"
     elseif Controller.state == status.pages and Controller.Page and Controller.Page.title then
         if Controller.Page.title == "Simplified Tuning" then
-            title = (sliderScope == "filter") and "Sliders Filtres" or "Sliders PID"
+            title = (sliderScope == "filter") and "Filter sliders" or "PID sliders"
         else
             title = Controller.Page.title
         end
@@ -1567,13 +1711,13 @@ local function drawHeader()
 
     local sub = string.format("%s | API %.2f", Controller.firmwareShort(), apiVersion or 0)
     if Controller.saving then
-        sub = Controller.retrying() and "Nouvel essai..." or "Sauvegarde EEPROM..."
+        sub = Controller.retrying() and "Retrying..." or "Saving to EEPROM..."
     elseif not Controller.hasTelemetry() then
-        sub = "Aucune telemetrie"
+        sub = "No telemetry"
     elseif stickBlockedByThr then
-        sub = "Baissez gaz (sticks bloques)"
+        sub = "Lower throttle (sticks locked)"
     elseif Controller.state == status.pages and not pageReady(Controller.Page) then
-        sub = "Chargement MSP..."
+        sub = "Loading MSP..."
     elseif Controller.fcStatus.loaded then
         sub = string.format("%s | P%d / R%d", Controller.firmwareShort(), Controller.fcStatus.pidProfile, Controller.fcStatus.rateProfile)
     end
@@ -1584,7 +1728,7 @@ local function drawHeader()
     local dirtyN = (Controller.state == status.pages) and Controller.dirtyCount() or 0
     if dirtyN > 0 and not T.IS_NARROW then
         local dx = T.W - 262
-        T.badge(dx, 7, 84, 22, "* " .. dirtyN .. " MODIF", T.COL_AMBER, T.TXT_DARK, T.FL_SML)
+        T.badge(dx, 7, 84, 22, "* " .. dirtyN .. " MOD", T.COL_AMBER, T.TXT_DARK, T.FL_SML)
     end
 
     local telem = Controller.hasTelemetry()
@@ -1705,18 +1849,18 @@ local function drawFooter()
     local bh = 34
     local by = fy + 5
 
-    T.button(rx, by, rw, bh, "Recharger", T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_SML)
+    T.button(rx, by, rw, bh, "Reload", T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_SML)
     addHit(rx, by, rw, bh, function()
         if not Controller.saving then
             closeEditor(true)
             local dn = Controller.dirtyCount()
             if dn > 0 then
                 openConfirm({
-                    title  = "ANNULER MODIFICATIONS",
-                    label  = string.format("Ignorer %d modification(s) ?", dn),
-                    detail = "Recharger depuis le controleur",
+                    title  = "DISCARD CHANGES",
+                    label  = string.format("Discard %d change(s)?", dn),
+                    detail = "Reload from controller",
                     color  = T.COL_ERR,
-                    okText = "RECHARGER",
+                    okText = "RELOAD",
                     onOk   = function() Controller.reload() end,
                 })
             else
@@ -1739,13 +1883,13 @@ local function drawFooter()
     local saveBg, saveBd, saveTxtCol, saveLbl
     if Controller.saving then
         saveBg, saveBd, saveTxtCol = T.COL_CYAN, T.COL_CYAN, T.TXT_DARK
-        saveLbl = Controller.retrying() and "Nouvel essai..." or "Sauvegarde..."
+        saveLbl = Controller.retrying() and "Retrying..." or "Saving..."
     elseif dirty then
         saveBg, saveBd, saveTxtCol = T.COL_AMBER, T.BF_ORANGE, T.TXT_DARK
-        saveLbl = string.format("* SAUVEGARDER (%d)", dirtyN)
+        saveLbl = string.format("* SAVE (%d)", dirtyN)
     else
         saveBg, saveBd, saveTxtCol = T.BG_BTN, T.COL_OK, T.TXT_MAIN
-        saveLbl = "Sauvegarder"
+        saveLbl = "Save"
     end
 
     T.button(nextX, by, sw, bh, saveLbl, saveBg, saveBd, saveTxtCol, nil, T.FL_BOLD)
@@ -1755,11 +1899,11 @@ local function drawFooter()
             local dn = Controller.dirtyCount()
             local pTitle = (Controller.Page and Controller.Page.title) or "Page"
             openConfirm({
-                title  = "CONFIRMER SAUVEGARDE",
-                label  = (dn > 0) and string.format("Enregistrer %d modif(s) ?", dn) or ("Enregistrer " .. pTitle .. " ?"),
-                detail = "Ecriture EEPROM sur le FC (" .. pTitle .. ")",
+                title  = "CONFIRM SAVE",
+                label  = (dn > 0) and string.format("Save %d change(s)?", dn) or ("Save " .. pTitle .. " ?"),
+                detail = "Writing EEPROM to FC (" .. pTitle .. ")",
                 color  = T.COL_AMBER,
-                okText = "ENREGISTRER",
+                okText = "SAVE",
                 onOk   = function() Controller.savePage() end,
             })
         end
@@ -1814,7 +1958,7 @@ local function drawNumericEditor()
     local bigStep = smartBigStep(f)
     if (f.mult or 1) < 0 then bigStep = -bigStep end
 
-    T.text(ex + 10, ey + 9, (editMeta and editMeta.title) or "Edition", col, T.FL_SML)
+    T.text(ex + 10, ey + 9, (editMeta and editMeta.title) or "Editing", col, T.FL_SML)
     T.text(ex + ew - 10, ey + 5, formatFieldValue(f), T.TXT_MAIN, bit32.bor(T.FL_MID, T.FL_RIGHT))
 
     local slX, slY, slW, slH = ex + 10, ey + 34, ew - 20, 18
@@ -1845,10 +1989,10 @@ local function drawNumericEditor()
     end
 
     local okW = math.floor((ew - 26) / 2)
-    T.button(ex + 10, ey + 98, okW, 30, "Annuler", T.BG_CARD, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_SML)
+    T.button(ex + 10, ey + 98, okW, 30, "Cancel", T.BG_CARD, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_SML)
     addHit(ex + 10, ey + 98, okW, 30, function() closeEditor(true) end, 4)
 
-    T.button(ex + 16 + okW, ey + 98, okW, 30, "APPLIQUER", col, col, T.TXT_DARK, nil, T.FL_BOLD)
+    T.button(ex + 16 + okW, ey + 98, okW, 30, "APPLY", col, col, T.TXT_DARK, nil, T.FL_BOLD)
     addHit(ex + 16 + okW, ey + 98, okW, 30, function() commitNumericEditor() end, 4)
 end
 
@@ -1869,37 +2013,70 @@ local function drawChoiceEditor()
     local my = T.HEADER_H + math.floor((T.H - T.HEADER_H - mh) / 2)
     local col = (editMeta and editMeta.color) or T.BF_ORANGE
 
-    addHit(0, T.HEADER_H, T.W, T.H - T.HEADER_H, function() closeEditor() end, 3, false)
+    local availH = (mh - 36 - 38)
+    local maxRows = math.max(1, math.floor((availH + gap) / (btnH + gap)))
+    local perPage = cols * maxRows
+    local totalPages = math.max(1, math.ceil(#opts / perPage))
+    if choicePage < 1 then choicePage = 1 elseif choicePage > totalPages then choicePage = totalPages end
+
+    local startIdx = (choicePage - 1) * perPage + 1
+    local endIdx = math.min(#opts, startIdx + perPage - 1)
+
+    addHit(0, T.HEADER_H, T.W, T.H - T.HEADER_H, function() closeEditor(true) end, 3, false)
 
     T.fill(mx, my, mw, mh, T.BG_HEADER)
     T.frame(mx, my, mw, mh, col, 2)
     T.fill(mx, my, mw, 3, col)
-    T.text(mx + math.floor(mw / 2), my + 10, (editMeta and editMeta.title) or "Choisir", col, bit32.bor(T.FL_BOLD, T.FL_CENTER))
+    local hdrTitle = (editMeta and editMeta.title) or "Select"
+    if totalPages > 1 then
+        hdrTitle = hdrTitle .. " (" .. choicePage .. "/" .. totalPages .. ")"
+    end
+    T.text(mx + math.floor(mw / 2), my + 10, hdrTitle, col, bit32.bor(T.FL_BOLD, T.FL_CENTER))
 
     local bw = math.floor((mw - 20 - gap * (cols - 1)) / cols)
-    for i = 1, #opts do
+    for i = startIdx, endIdx do
         local o = opts[i]
-        local r = math.floor((i - 1) / cols)
-        local c = (i - 1) % cols
+        local slot = i - startIdx
+        local r = math.floor(slot / cols)
+        local c = slot % cols
         local bx = mx + 10 + c * (bw + gap)
         local by = my + 36 + r * (btnH + gap)
-        if by + btnH <= my + mh - 38 then
-            local isSel = (f.value == o.val)
-            T.button(bx, by, bw, btnH, o.label, isSel and col or T.BG_BTN, isSel and col or T.BORDER_HI, isSel and T.TXT_DARK or T.TXT_MAIN, nil, T.FL_SML)
-            addHit(bx, by, bw, btnH, function()
-                local ov = f.value
-                local title = (editMeta and editMeta.title) or f.t or "Choix"
-                local c = col
-                closeEditor(false)
-                if o.val ~= ov then
-                    confirmFieldChange(f, title, ov, o.val, c)
-                end
-            end, 4)
-        end
+        local isSel = (f.value == o.val)
+        T.button(bx, by, bw, btnH, o.label, isSel and col or T.BG_BTN, isSel and col or T.BORDER_HI, isSel and T.TXT_DARK or T.TXT_MAIN, nil, T.FL_SML)
+        addHit(bx, by, bw, btnH, function()
+            local ov = f.value
+            local oldSnap = editSnapshot or snapshotPageState(Controller.Page)
+            local title = (editMeta and editMeta.title) or f.t or "Choice"
+            local cCol = col
+            closeEditor(false)
+            if o.val ~= ov then
+                confirmFieldChange(f, title, ov, o.val, cCol, nil, oldSnap, nil)
+            end
+        end, 4)
     end
 
-    T.button(mx + 10, my + mh - 34, mw - 20, 28, "Fermer", T.BG_CARD, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_SML)
-    addHit(mx + 10, my + mh - 34, mw - 20, 28, function() closeEditor() end, 4)
+    local botY = my + mh - 34
+    if totalPages > 1 then
+        local navW = 46
+        local closeW = mw - 20 - navW * 2 - 12
+        T.button(mx + 10, botY, navW, 28, "<", T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_BOLD)
+        addHit(mx + 10, botY, navW, 28, function()
+            choicePage = (choicePage <= 1) and totalPages or (choicePage - 1)
+            focusIdx = 1
+        end, 4)
+
+        T.button(mx + 10 + navW + 6, botY, closeW, 28, "Close", T.BG_CARD, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_SML)
+        addHit(mx + 10 + navW + 6, botY, closeW, 28, function() closeEditor(true) end, 4)
+
+        T.button(mx + mw - 10 - navW, botY, navW, 28, ">", T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_BOLD)
+        addHit(mx + mw - 10 - navW, botY, navW, 28, function()
+            choicePage = (choicePage >= totalPages) and 1 or (choicePage + 1)
+            focusIdx = 1
+        end, 4)
+    else
+        T.button(mx + 10, botY, mw - 20, 28, "Close", T.BG_CARD, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_SML)
+        addHit(mx + 10, botY, mw - 20, 28, function() closeEditor(true) end, 4)
+    end
 end
 
 local function drawUnsavedModal()
@@ -1911,16 +2088,16 @@ local function drawUnsavedModal()
     T.frame(mx, my, mw, mh, T.COL_AMBER, 2)
     T.fill(mx, my, mw, 4, T.COL_AMBER)
 
-    T.text(mx + math.floor(mw / 2), my + 12, "MODIFICATIONS NON SAUVEES", T.COL_AMBER, bit32.bor(T.FL_BOLD, T.FL_CENTER))
-    T.text(mx + math.floor(mw / 2), my + 36, string.format("%d parametre(s) modifie(s).", Controller.dirtyCount()), T.TXT_MAIN, bit32.bor(T.FL_SML, T.FL_CENTER))
+    T.text(mx + math.floor(mw / 2), my + 12, "UNSAVED CHANGES", T.COL_AMBER, bit32.bor(T.FL_BOLD, T.FL_CENTER))
+    T.text(mx + math.floor(mw / 2), my + 36, string.format("%d modified setting(s).", Controller.dirtyCount()), T.TXT_MAIN, bit32.bor(T.FL_SML, T.FL_CENTER))
 
-    T.button(mx + 16, my + 60, mw - 32, 38, "Sauvegarder maintenant", T.COL_AMBER, T.BF_ORANGE, T.TXT_DARK, nil, T.FL_BOLD)
+    T.button(mx + 16, my + 60, mw - 32, 38, "Save now", T.COL_AMBER, T.BF_ORANGE, T.TXT_DARK, nil, T.FL_BOLD)
     addHit(mx + 16, my + 60, mw - 32, 38, function()
         pendingNav = nil
         Controller.savePage()
     end, 5)
 
-    T.button(mx + 16, my + 104, mw - 32, 36, "Ignorer et quitter la page", T.BG_CARD, T.COL_ERR, T.TXT_MAIN, T.COL_ERR, T.FL_BOLD)
+    T.button(mx + 16, my + 104, mw - 32, 36, "Discard and leave page", T.BG_CARD, T.COL_ERR, T.TXT_MAIN, T.COL_ERR, T.FL_BOLD)
     addHit(mx + 16, my + 104, mw - 32, 36, function()
         local fn = pendingNav
         pendingNav = nil
@@ -1928,7 +2105,7 @@ local function drawUnsavedModal()
         if fn then fn() end
     end, 5)
 
-    T.button(mx + 16, my + 146, mw - 32, 34, "Annuler (Rester)", T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_BOLD)
+    T.button(mx + 16, my + 146, mw - 32, 34, "Cancel (stay)", T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_BOLD)
     addHit(mx + 16, my + 146, mw - 32, 34, function() pendingNav = nil end, 5)
 end
 
@@ -1949,7 +2126,7 @@ local function drawConfirmActionModal()
     T.frame(mx, my, mw, mh, col, 2)
     T.fill(mx, my, mw, 4, col)
 
-    T.text(mx + math.floor(mw / 2), my + 11, pc.title or "CONFIRMER MODIFICATION", col, bit32.bor(T.FL_BOLD, T.FL_CENTER))
+    T.text(mx + math.floor(mw / 2), my + 11, pc.title or "CONFIRM CHANGE", col, bit32.bor(T.FL_BOLD, T.FL_CENTER))
     T.text(mx + math.floor(mw / 2), my + 36, pc.label or "", T.TXT_MAIN, bit32.bor(T.FL_BOLD, T.FL_CENTER))
 
     -- Highlighted Old --> New diff box
@@ -1960,10 +2137,10 @@ local function drawConfirmActionModal()
     local bw = math.floor((mw - 36) / 2)
     local by = my + mh - 48
     -- Left = Annuler (focusIdx 1 by default for safety), Right = CONFIRMER (focusIdx 2)
-    T.button(mx + 12, by, bw, 38, "Annuler", T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_BOLD)
+    T.button(mx + 12, by, bw, 38, "Cancel", T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_BOLD)
     addHit(mx + 12, by, bw, 38, cancelPendingConfirm, 6)
 
-    T.button(mx + 24 + bw, by, bw, 38, pc.okText or "CONFIRMER", T.COL_OK, T.COL_OK, T.TXT_DARK, nil, T.FL_BOLD)
+    T.button(mx + 24 + bw, by, bw, 38, pc.okText or "CONFIRM", T.COL_OK, T.COL_OK, T.TXT_DARK, nil, T.FL_BOLD)
     addHit(mx + 24 + bw, by, bw, 38, acceptPendingConfirm, 6)
 end
 
@@ -1977,9 +2154,9 @@ local function drawInitScreen()
     T.frame(cx, cy, cw, ch, T.BORDER_HI, 1)
     T.fill(cx, cy, cw, 4, T.BF_ORANGE)
 
-    T.text(cx + math.floor(cw / 2), cy + 18, "CONNEXION AU CONTROLEUR", T.BF_ORANGE, bit32.bor(T.FL_BOLD, T.FL_CENTER))
+    T.text(cx + math.floor(cw / 2), cy + 18, "CONNECTING TO CONTROLLER", T.BF_ORANGE, bit32.bor(T.FL_BOLD, T.FL_CENTER))
     T.text(cx + math.floor(cw / 2), cy + 52, Controller.initText(), T.TXT_MAIN, T.FL_CENTER)
-    T.text(cx + math.floor(cw / 2), cy + 88, "Lien CRSF / ELRS / S.Port requis", T.TXT_MUTED, bit32.bor(T.FL_SML, T.FL_CENTER))
+    T.text(cx + math.floor(cw / 2), cy + 88, "CRSF / ELRS / S.Port link required", T.TXT_MUTED, bit32.bor(T.FL_SML, T.FL_CENTER))
 end
 
 local function drawConfirmScreen()
@@ -2012,14 +2189,14 @@ local function drawConfirmScreen()
 
     -- Left = Annuler (index 1, safe default), Right = Confirmer (index 2)
     local bw = math.floor((cw - 36) / 2)
-    T.button(cx + 12, cy + ch - 52, bw, 40, "Annuler", T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_BOLD)
+    T.button(cx + 12, cy + ch - 52, bw, 40, "Cancel", T.BG_BTN, T.BORDER_HI, T.TXT_MAIN, nil, T.FL_BOLD)
     addHit(cx + 12, cy + ch - 52, bw, 40, function()
         Controller.confirmCancel()
         focusIdx = 0
         lockAllSticks()
     end, 5)
 
-    T.button(cx + 24 + bw, cy + ch - 52, bw, 40, "Confirmer", T.COL_OK, T.COL_OK, T.TXT_DARK, nil, T.FL_BOLD)
+    T.button(cx + 24 + bw, cy + ch - 52, bw, 40, "Confirm", T.COL_OK, T.COL_OK, T.TXT_DARK, nil, T.FL_BOLD)
     addHit(cx + 24 + bw, cy + ch - 52, bw, 40, function()
         Controller.confirmAccept()
         focusIdx = 0
@@ -2064,6 +2241,7 @@ local function handleTouch(event, touchState)
         if topHit and topHit.sliderCfg and not pendingConfirm then
             activeSlider = topHit.sliderCfg
             activeSliderOrigVal = activeSlider.field.value
+            activeSliderSnap = snapshotPageState(Controller.Page)
             applySliderAtX(activeSlider, tx)
             tapHandled = true
             lastTapTS = getTime()
@@ -2071,7 +2249,7 @@ local function handleTouch(event, touchState)
         end
 
         -- Instant response on fixed chrome & non-scrollable screens
-        local minL = (maxScroll == 0 or pendingConfirm ~= nil or editField ~= nil or pendingNav ~= nil or Controller.state == status.confirm) and 1 or 2
+        local minL = menuOpen and 9 or ((maxScroll == 0 or pendingConfirm ~= nil or editField ~= nil or pendingNav ~= nil or Controller.state == status.confirm) and 1 or 2)
         if dispatchTap(tx, ty, minL) then
             tapHandled = true
             lastTapTS = getTime()
@@ -2108,13 +2286,16 @@ local function handleTouch(event, touchState)
             if event == EVT_TOUCH_BREAK then
                 local sl = activeSlider
                 local origVal = activeSliderOrigVal
+                local origSnap = activeSliderSnap
                 activeSlider = nil
                 activeSliderOrigVal = nil
+                activeSliderSnap = nil
                 dragActive = false
                 dragMoved = false
                 if sl.isInline and origVal ~= nil and sl.field.value ~= origVal then
                     local newVal = sl.field.value
-                    confirmFieldChange(sl.field, sl.title, origVal, newVal, sl.color, sl.unit)
+                    local newSnap = snapshotPageState(Controller.Page)
+                    confirmFieldChange(sl.field, sl.title, origVal, newVal, sl.color, sl.unit, origSnap, newSnap)
                 else
                     Controller.postEdit(sl.field)
                 end
@@ -2320,14 +2501,19 @@ local function handleKeys(event)
     end
 end
 
--- Radio Stick Navigation (Pitch=Up/Down, Roll=Enter/Back or -/+ in editor, Yaw=Pages or OK/Cancel)
+-- Optional Radio Stick Navigation (OFF by default; Pitch=Up/Down, Roll=Enter/Back or -/+ in editor; Yaw never used)
 local function handleSticks()
+    if not stickNavEnabled then
+        stickBlockedByThr = false
+        return
+    end
     if Controller.state == status.init or Controller.saving or activeSlider then
         return
     end
-    -- Safety guard 1: never navigate by sticks if FC reports armed
-    if Controller.fcStatus and Controller.fcStatus.armed then
+    -- Safety guard 1: block sticks unless FC armed state is freshly known and disarmed
+    if not Controller.isArmedKnownSafe() then
         stickBlockedByThr = false
+        lockAllSticks()
         return
     end
     local now = getTime()
@@ -2340,8 +2526,8 @@ local function handleSticks()
         return
     end
 
-    -- Safety guard 2: throttle MUST be low (< -600) to avoid triggering Betaflight's
-    -- native High-Throttle stick commands (Acc Calibration & Acc Trim on the FC!)
+    -- Safety guard 2: throttle MUST be low (<= -600) to avoid triggering Betaflight's
+    -- native High-Throttle stick commands (Acc Calibration & Acc Trim on the FC).
     local thrVal = readStick("thr")
     if thrVal > -600 then
         stickBlockedByThr = true
@@ -2350,12 +2536,15 @@ local function handleSticks()
     end
     stickBlockedByThr = false
 
-    -- Safety guard 3: ignore simultaneous multi-axis stick combos (e.g. Yaw Left + Pitch Down
-    -- triggers Betaflight Gyro Calibration; Yaw Left + Roll changes PID profile on the FC!)
+    -- Safety guard 3: ignore any Yaw deflection (low throttle + yaw right can arm the FC
+    -- if enable_stick_arming is on) and ignore simultaneous multi-axis stick combos.
+    if math.abs(readStick("rud")) >= STICK_REL then
+        lockAllSticks()
+        return
+    end
     local activeAxes = 0
     if math.abs(readStick("ele")) >= STICK_REL then activeAxes = activeAxes + 1 end
     if math.abs(readStick("ail")) >= STICK_REL then activeAxes = activeAxes + 1 end
-    if math.abs(readStick("rud")) >= STICK_REL then activeAxes = activeAxes + 1 end
     if activeAxes > 1 then
         lockAllSticks()
         return
@@ -2366,20 +2555,19 @@ local function handleSticks()
         local list = focusableList()
         local ele = pollStickAxis("ele", true, false)
         local ail = pollStickAxis("ail", false, false)
-        local rud = pollStickAxis("rud", false, false)
         if ele ~= 0 and #list > 0 then
             if ele < 0 then
                 focusIdx = (focusIdx % #list) + 1
             else
                 focusIdx = (focusIdx <= 1) and #list or (focusIdx - 1)
             end
-        elseif ail > 0 or rud > 0 then
+        elseif ail > 0 then
             if focusIdx >= 1 and list[focusIdx] then
                 list[focusIdx].fn()
             else
                 cancelPendingConfirm()
             end
-        elseif ail < 0 or rud < 0 then
+        elseif ail < 0 then
             cancelPendingConfirm()
         end
         return
@@ -2390,14 +2578,13 @@ local function handleSticks()
         local list = focusableList()
         local ele = pollStickAxis("ele", true, false)
         local ail = pollStickAxis("ail", false, false)
-        local rud = pollStickAxis("rud", false, false)
         if ele ~= 0 and #list > 0 then
             if ele < 0 then
                 focusIdx = (focusIdx % #list) + 1
             else
                 focusIdx = (focusIdx <= 1) and #list or (focusIdx - 1)
             end
-        elseif ail > 0 or rud > 0 then
+        elseif ail > 0 then
             if focusIdx >= 1 and list[focusIdx] then
                 list[focusIdx].fn()
                 focusIdx = 0
@@ -2405,7 +2592,7 @@ local function handleSticks()
             elseif #list > 0 then
                 focusIdx = 1
             end
-        elseif ail < 0 or rud < 0 then
+        elseif ail < 0 then
             pendingNav = nil
             focusIdx = 0
             lockAllSticks()
@@ -2414,19 +2601,18 @@ local function handleSticks()
     end
 
     -- 2. Confirmation screen (e.g. Acc Cal, Blackbox Erase, Board Info)
-    --    Safe behavior: focusIdx defaults to 1 (Annuler); NEVER auto-accepts!
+    --    Safe behavior: focusIdx defaults to 1 (Cancel); NEVER auto-accepts!
     if Controller.state == status.confirm then
         local list = focusableList()
         local ele = pollStickAxis("ele", true, false)
         local ail = pollStickAxis("ail", false, false)
-        local rud = pollStickAxis("rud", false, false)
         if ele ~= 0 and #list > 0 then
             if ele < 0 then
                 focusIdx = (focusIdx % #list) + 1
             else
                 focusIdx = (focusIdx <= 1) and #list or (focusIdx - 1)
             end
-        elseif ail > 0 or rud > 0 then
+        elseif ail > 0 then
             if focusIdx >= 1 and list[focusIdx] then
                 list[focusIdx].fn()
             else
@@ -2434,7 +2620,7 @@ local function handleSticks()
                 focusIdx = 0
                 lockAllSticks()
             end
-        elseif ail < 0 or rud < 0 then
+        elseif ail < 0 then
             Controller.confirmCancel()
             focusIdx = 0
             lockAllSticks()
@@ -2448,47 +2634,40 @@ local function handleSticks()
             local list = focusableList()
             local ele = pollStickAxis("ele", true, false)
             local ail = pollStickAxis("ail", false, false)
-            local rud = pollStickAxis("rud", false, false)
             if ele ~= 0 and #list > 0 then
                 if ele < 0 then
                     focusIdx = (focusIdx % #list) + 1
                 else
                     focusIdx = (focusIdx <= 1) and #list or (focusIdx - 1)
                 end
-            elseif ail > 0 or rud > 0 then
+            elseif ail > 0 then
                 if focusIdx >= 1 and list[focusIdx] then
                     list[focusIdx].fn()
                     lockAllSticks()
                 elseif #list > 0 then
                     focusIdx = 1
                 end
-            elseif ail < 0 or rud < 0 then
-                closeEditor(false)
+            elseif ail < 0 then
+                closeEditor(true)
             end
         else
-            -- Numeric editor: Roll = fine -/+, Pitch = big -/+, Yaw Right = OK, Yaw Left = Cancel
+            -- Numeric editor: Roll = fine -/+, Pitch = big -/+ (use ENTER/EXIT or touch for Apply/Cancel)
             local ail = pollStickAxis("ail", true, true)
             local ele = pollStickAxis("ele", true, false)
-            local rud = pollStickAxis("rud", false, false)
             if ail ~= 0 then
                 Controller.incFieldValue(editField, ail)
             elseif ele ~= 0 then
                 local bigStep = smartBigStep(editField)
                 if (editField.mult or 1) < 0 then bigStep = -bigStep end
                 Controller.setFieldValue(editField, (editField.value or 0) + ele * bigStep)
-            elseif rud > 0 then
-                commitNumericEditor()
-            elseif rud < 0 then
-                closeEditor(true)
             end
         end
         return
     end
 
-    -- 4. Normal Menu / Settings Navigation
+    -- 4. Normal Menu / Settings Navigation (Pitch + Roll only; Yaw is never used)
     local ele = pollStickAxis("ele", true, false)
     local ail = pollStickAxis("ail", false, false)
-    local rud = pollStickAxis("rud", false, false)
 
     if ele < 0 then
         stepFocus(1)
@@ -2509,10 +2688,6 @@ local function handleSticks()
             selectCategory("dash")
             lockAllSticks()
         end
-    elseif rud > 0 then
-        navPageStep(1)
-    elseif rud < 0 then
-        navPageStep(-1)
     end
 end
 
@@ -2526,10 +2701,21 @@ function UI.render(event, touchState)
         lockAllSticks()
         if event == EVT_VIRTUAL_EXIT then
             menuOpen = false
-        elseif event == EVT_VIRTUAL_NEXT or event == EVT_VIRTUAL_PREV then
-            T.gfx.save(T.gfx.lang == "fr" and "en" or "fr")
+            focusIdx = 0
+        elseif event == EVT_VIRTUAL_NEXT or event == EVT_VIRTUAL_NEXT_REPT then
+            local list = focusableList()
+            if #list > 0 then focusIdx = (focusIdx % #list) + 1 end
+        elseif event == EVT_VIRTUAL_PREV or event == EVT_VIRTUAL_PREV_REPT then
+            local list = focusableList()
+            if #list > 0 then focusIdx = (focusIdx <= 1) and #list or (focusIdx - 1) end
         elseif event == EVT_VIRTUAL_ENTER then
-            menuOpen = false
+            local list = focusableList()
+            if focusIdx >= 1 and list[focusIdx] then
+                list[focusIdx].fn()
+            else
+                menuOpen = false
+                focusIdx = 0
+            end
         else
             handleTouch(event, touchState)
         end
@@ -2554,7 +2740,10 @@ function UI.render(event, touchState)
         Controller.selectPage()
         if not Controller.saving then
             Controller.requestPageIfNeeded()
+            Controller.pollArmedStatus()
         end
+    elseif Controller.state == status.confirm then
+        Controller.pollArmedStatus()
     end
 
     hitBoxes = {}

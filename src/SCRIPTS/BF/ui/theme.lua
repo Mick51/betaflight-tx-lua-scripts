@@ -1,4 +1,4 @@
--- Betaflight Configurator dark theme & LCD drawing helpers (TX15 480x320)
+-- Betaflight Configurator dark theme & LCD drawing helpers (multi-resolution colour LCD)
 local gfx = assert(loadScript("ui/gfx.lua"))()
 gfx.load()
 local lcd = gfx

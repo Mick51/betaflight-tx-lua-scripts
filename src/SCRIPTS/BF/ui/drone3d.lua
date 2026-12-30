@@ -1,4 +1,4 @@
--- Live 3D FPV Quadcopter renderer for RadioMaster TX15 (EdgeTX lcd.*)
+-- Live 3D FPV Quadcopter renderer (colour LCD)
 -- Betaflight Configurator PC style:
 --   * 6 deg horizontal chase view, rear RED / front GREEN props, cyan motors
 --   * Full background coordinate grid (minor + major lines)

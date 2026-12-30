@@ -214,7 +214,7 @@ function Graphs.drawFilters1(x, y, w, h, Page)
     local gEff1 = (gDynMin > 0) and gDynMin or gLp1
     local dEff1 = (dDynMin > 0) and dDynMin or dLp1
 
-    T.text(x + 8, y + 6, "FILTRES 0-1kHz", T.COL_AMBER, T.FL_SML)
+    T.text(x + 8, y + 6, "FILTERS 0-1kHz", T.COL_AMBER, T.FL_SML)
     T.fill(x + w - 126, y + 9, 7, 7, T.COL_CYAN)
     T.text(x + w - 116, y + 6, "GYRO",   T.COL_CYAN,  T.FL_SML)
     T.fill(x + w - 68,  y + 9, 7, 7, T.COL_AMBER)
